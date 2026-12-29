@@ -178,7 +178,8 @@ class SmzdmService {
       final m = RegExp(r'(\d{6,})').firstMatch(attr);
       if (m != null) return m.group(1);
     }
-    final href = li.querySelector('a[href*="/p/"]')?.attributes['href'];
+    final href = (li.localName == 'a' ? li : li.querySelector('a[href*="/p/"]'))
+        ?.attributes['href'];
     if (href != null) {
       final m = RegExp(r'/p/(\d+)').firstMatch(href);
       if (m != null) return m.group(1);
