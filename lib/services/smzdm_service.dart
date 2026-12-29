@@ -188,7 +188,7 @@ class SmzdmService {
   static String _discoverPrice(Element card) {
     final main = card.querySelector('.feed-deal-price__main');
     if (main != null) {
-      final value = main.text.replaceAll(RegExp(r'\\s+'), '').trim();
+      final value = main.text.replaceAll(RegExp(r'\s+'), '').trim();
       if (value.isNotEmpty) return value;
     }
     for (final selector in ['.z-highlight', '[class*="price"]']) {
