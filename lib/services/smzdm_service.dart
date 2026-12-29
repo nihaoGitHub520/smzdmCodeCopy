@@ -22,6 +22,12 @@ import 'number_filter.dart';
 /// - 评论仍是服务端直出：优先 #commentTabBlockNew 内
 ///   li.comment-main-list-item / .comment-main-list-item-content-comment。
 class SmzdmService {
+  /// 反爬兜底抓取器：由 HomePage 注入 WebView 实现（执行 JS 挑战后回传 DOM）
+  static Future<String> Function(String url)? htmlFetcher;
+
+  /// WebView 验证后拿到的 document.cookie，供普通 HTTP 请求复用
+  static String Function()? cookieProvider;
+
   static const _userAgent =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -69,8 +75,16 @@ class SmzdmService {
     final uri = Uri.tryParse(raw);
     if (uri == null) throw Exception('榜单页链接格式不正确');
 
-    final body = await _get(uri.replace(fragment: ''), raw);
-    return parseDiscoverItems(body, limit: limit);
+    final clean = uri.replace(fragment: '');
+    final body = await _get(clean, raw);
+    try {
+      return parseDiscoverItems(body, limit: limit);
+    } catch (_) {
+      // 200 但返回空壳 / 新版结构没解析出来时，再用 WebView 抓一次
+      final fallback = htmlFetcher;
+      if (fallback == null) rethrow;
+      return parseDiscoverItems(await fallback(clean.toString()), limit: limit);
+    }
   }
 
   static const _defaultDiscover =
@@ -247,8 +261,14 @@ class SmzdmService {
     final uri = Uri.tryParse(target);
     if (uri == null) throw Exception('链接格式不正确');
 
-    final body = await _get(uri.replace(fragment: ''), target);
-    return parseComments(body);
+    final clean = uri.replace(fragment: '');
+    final body = await _get(clean, target);
+    final list = parseComments(body);
+    if (list.isNotEmpty) return list;
+    // HTTP 拿到的是空壳页时，用 WebView 再抓一次
+    final fallback = htmlFetcher;
+    if (fallback == null) return list;
+    return parseComments(await fallback(clean.toString()));
   }
 
   /// 从详情页 HTML 解析最新评论（纯净函数，方便单测）
@@ -312,7 +332,23 @@ class SmzdmService {
   // 通用 GET
   // -------------------------------------------------------------------------
 
+  /// 先走轻量 HTTP；遇到 JS 挑战（202 + probe.js）自动切到 WebView 兜底
   static Future<String> _get(Uri uri, String referer) async {
+    try {
+      return await _httpGet(uri, referer);
+    } catch (_) {
+      final fallback = htmlFetcher;
+      if (fallback == null) rethrow;
+      final body = await fallback(uri.toString());
+      if (body.length < 4000 && body.contains('probe.js')) {
+        throw Exception('网页验证未通过，请点「打开网页验证」手动通过后重试');
+      }
+      return body;
+    }
+  }
+
+  static Future<String> _httpGet(Uri uri, String referer) async {
+    final cookie = cookieProvider?.call() ?? '';
     final resp = await http.get(
       uri,
       headers: {
@@ -324,21 +360,23 @@ class SmzdmService {
         'Referer': referer.startsWith('https://www.smzdm.com/')
             ? 'https://www.smzdm.com/'
             : referer,
+        // WebView 过验证后拿到的 cookie，能复用就别再挑战一次
+        if (cookie.isNotEmpty) 'Cookie': cookie,
       },
-    ).timeout(const Duration(seconds: 25));
+    ).timeout(const Duration(seconds: 20));
 
     // 统一按 UTF-8 解码，避免中文乱码
     final body = utf8.decode(resp.bodyBytes, allowMalformed: true);
 
-    // 站点反爬会返回 202 + probe.js 验证页，给出可识别的提示
+    // 站点反爬会返回 202 + probe.js 验证页
     if (resp.statusCode != 200) {
       if (resp.statusCode == 202 || body.contains('probe.js')) {
-        throw Exception('被网站反爬拦截（HTTP 202 验证页），请稍后重试或换个网络');
+        throw Exception('被网站反爬拦截（HTTP 202 验证页）');
       }
       throw Exception('网页返回状态码 ${resp.statusCode}');
     }
     if (body.length < 2000 && body.contains('probe.js')) {
-      throw Exception('被网站反爬拦截（验证页），请稍后重试或换个网络');
+      throw Exception('被网站反爬拦截（验证页）');
     }
     return body;
   }

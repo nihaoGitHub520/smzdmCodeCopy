@@ -2,14 +2,16 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
+import 'package:webview_flutter/webview_flutter.dart';
 
 import '../constants.dart';
 import '../models/comment_item.dart';
 import '../models/discover_item.dart';
 import '../services/number_filter.dart';
 import '../services/smzdm_service.dart';
+import '../services/web_fetcher.dart';
 
-/// 列表来源：自动（发现页第一条爆料） / 手动（输入框里的链接）
+/// 列表来源：自动（榜单第一条商品） / 手动（输入框里的链接）
 enum FetchMode { auto, manual }
 
 class HomePage extends StatefulWidget {
@@ -30,6 +32,11 @@ class _HomePageState extends State<HomePage> {
   int _feedIndex = 0;
   FetchMode _mode = FetchMode.auto;
   bool _settingsOpen = false;
+  bool _webVisible = false;
+  bool _needVerify = false;
+
+  /// 隐藏的 WebView：站点要求 JS 挑战 / 验证码时用真实浏览器内核过验证
+  late final WebViewController _webController;
 
   DiscoverItem? get _feed =>
       (_feedIndex >= 0 && _feedIndex < _feeds.length) ? _feeds[_feedIndex] : null;
@@ -37,6 +44,14 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
+    _webController = WebViewController()
+      ..setJavaScriptMode(JavaScriptMode.unrestricted)
+      ..setNavigationDelegate(NavigationDelegate(
+        onPageFinished: (url) => WebFetcher.instance.onPageFinished(url),
+      ));
+    WebFetcher.instance.attach(_webController);
+    SmzdmService.htmlFetcher = WebFetcher.instance.load;
+    SmzdmService.cookieProvider = () => WebFetcher.instance.cookie;
     _boot();
   }
 
@@ -79,6 +94,39 @@ class _HomePageState extends State<HomePage> {
     if (mounted) setState(() => _status = s);
   }
 
+  /// 统一处理错误：判断是不是「需要人工过网页验证」
+  void _handleError(String prefix, Object e) {
+    final msg = e.toString();
+    _needVerify =
+        msg.contains('网页验证') || WebFetcher.instance.needManualVerify;
+    _setStatus('$prefix$msg${_needVerify ? '（可点下方按钮手动通过验证）' : ''}');
+  }
+
+  /// 展开隐藏的 WebView，让用户手动完成验证码
+  Future<void> _openVerify() async {
+    setState(() => _webVisible = true);
+    if (WebFetcher.instance.lastUrl.isEmpty) {
+      final url = _discoverController.text.trim().isEmpty
+          ? kDiscoverUrl
+          : _discoverController.text.trim();
+      try {
+        await WebFetcher.instance.load(url);
+      } catch (_) {
+        // 等用户在网页里完成验证
+      }
+    }
+  }
+
+  /// 验证完成后：保留当前页面，直接重新解析
+  void _verified() {
+    WebFetcher.instance.markVerified();
+    setState(() {
+      _webVisible = false;
+      _needVerify = false;
+    });
+    _refresh();
+  }
+
   // -------------------------------------------------------------------------
   // 自动：24小时最热榜首条商品 → 它的最新评论
   // -------------------------------------------------------------------------
@@ -99,11 +147,12 @@ class _HomePageState extends State<HomePage> {
       setState(() {
         _feeds = feeds;
         _feedIndex = 0;
+        _needVerify = false;
       });
       await _loadComments(feeds.first);
       await _persist();
     } catch (e) {
-      _setStatus('自动获取失败：$e');
+      _handleError('自动获取失败：', e);
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -143,7 +192,7 @@ class _HomePageState extends State<HomePage> {
     try {
       await _loadComments(_feeds[_feedIndex]);
     } catch (e) {
-      _setStatus('读取失败：$e');
+      _handleError('读取失败：', e);
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -173,10 +222,11 @@ class _HomePageState extends State<HomePage> {
       setState(() {
         _comments = comments.take(kMaxShowComments).toList();
         _status = comments.isEmpty ? '没解析到评论' : '${comments.length} 条最新评论';
+        _needVerify = false;
       });
       await _persist();
     } catch (e) {
-      _setStatus('抓取失败：$e');
+      _handleError('抓取失败：', e);
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -277,7 +327,9 @@ class _HomePageState extends State<HomePage> {
           ),
         ],
       ),
-      body: RefreshIndicator(
+      body: Stack(
+        children: [
+          RefreshIndicator(
         onRefresh: _refresh,
         child: ListView(
           physics: const AlwaysScrollableScrollPhysics(),
@@ -344,6 +396,34 @@ class _HomePageState extends State<HomePage> {
             const SizedBox(height: 8),
             Text('状态：$_status',
                 style: const TextStyle(color: Colors.grey, fontSize: 12)),
+            if (_needVerify || _webVisible) ...[
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: _openVerify,
+                      icon: const Icon(Icons.public, size: 16),
+                      label: const Text('打开网页验证'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: _busy ? null : _verified,
+                      icon: const Icon(Icons.check, size: 16),
+                      label: const Text('验证完成，重新抓取'),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                '站点有 JS 验证：首次会自动用内置网页通过；若仍失败，'
+                '点「打开网页验证」在展开的页面里完成验证，再点「验证完成」。',
+                style: TextStyle(fontSize: 11, color: Colors.black45, height: 1.4),
+              ),
+            ],
 
             // ------- 更多设置（发现页链接） -------
             Theme(
@@ -397,6 +477,22 @@ class _HomePageState extends State<HomePage> {
               ..._comments.map(_buildCommentTile),
           ],
         ),
+          ),
+          Positioned(
+            left: 0,
+            top: 0,
+            right: _webVisible ? 0 : null,
+            bottom: _webVisible ? 0 : null,
+            width: _webVisible ? null : 1,
+            height: _webVisible ? null : 1,
+            child: _webVisible
+                ? WebViewWidget(controller: _webController)
+                : Opacity(
+                    opacity: 0.01,
+                    child: WebViewWidget(controller: _webController),
+                  ),
+          ),
+        ],
       ),
     );
   }
