@@ -1,9 +1,10 @@
 /// App 显示名（桌面图标 / 标题栏统一用这个）
 const String kAppName = '多多福袋助手';
 
-/// 发现页：从这里取「最新爆料」列表，取第一个条目的页面 ID
+/// 精选页：从这里取「24小时最热」列表，取第一个条目的页面 ID
 /// （如失效可在 App 的「更多设置」里改成别的发现页链接）
-const String kDiscoverUrl = 'https://faxian.smzdm.com/h2s8645t0f0c0p1/';
+const String kDiscoverUrl =
+    'https://www.smzdm.com/jingxuan/?tab=hour_rank&sub_tab=hot24';
 
 /// 从发现页最多缓存多少条爆料（第一个没评论时可点「下一条」往后翻）
 const int kDiscoverFeedLimit = 10;
@@ -22,7 +23,7 @@ const int kMaxShowComments = 12;
 /// 当前监控的商品链接
 const String kPrefUrl = 'monitor_url';
 
-/// 发现页链接
+/// 精选页链接
 const String kPrefDiscoverUrl = 'discover_url';
 
 // ---------------------------------------------------------------------------
