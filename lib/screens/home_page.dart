@@ -54,7 +54,13 @@ class _HomePageState extends State<HomePage> {
   Future<void> _boot() async {
     final prefs = await SharedPreferences.getInstance();
     final url = prefs.getString(kPrefUrl) ?? kDefaultUrl;
-    final discover = prefs.getString(kPrefDiscoverUrl) ?? kDiscoverUrl;
+    var discover = prefs.getString(kPrefDiscoverUrl) ?? kDiscoverUrl;
+    // 站点改版：本地还存着旧发现页链接时，自动迁移到新的 24小时最热榜单
+    if (discover.trim() == kLegacyDiscoverUrl ||
+        discover.contains('faxian.smzdm.com')) {
+      discover = kDiscoverUrl;
+      await prefs.setString(kPrefDiscoverUrl, discover);
+    }
     if (!mounted) return;
     _urlController.text = url;
     _discoverController.text = discover;
@@ -74,7 +80,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   // -------------------------------------------------------------------------
-  // 自动：发现页第一条爆料 → 它的最新评论
+  // 自动：24小时最热榜首条商品 → 它的最新评论
   // -------------------------------------------------------------------------
 
   Future<void> _autoFetch() async {
@@ -82,7 +88,7 @@ class _HomePageState extends State<HomePage> {
     setState(() {
       _busy = true;
       _mode = FetchMode.auto;
-      _status = '正在打开发现页，找最新爆料…';
+      _status = '正在打开「24小时最热」榜单…';
     });
     try {
       final feeds = await SmzdmService.fetchDiscoverItems(
@@ -287,7 +293,7 @@ class _HomePageState extends State<HomePage> {
                   child: FilledButton.icon(
                     onPressed: _busy ? null : _autoFetch,
                     icon: const Icon(Icons.bolt, size: 18),
-                    label: Text(_busy ? '处理中…' : '自动取最新爆料'),
+                    label: Text(_busy ? '处理中…' : '自动取榜单首条'),
                   ),
                 ),
                 const SizedBox(width: 8),
@@ -349,7 +355,7 @@ class _HomePageState extends State<HomePage> {
                 onExpansionChanged: (v) => _settingsOpen = v,
                 title: const Text('更多设置',
                     style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-                subtitle: const Text('发现页链接（自动取爆料就从这个页面取）',
+                subtitle: const Text('榜单页链接（自动取商品就从这个页面取）',
                     style: TextStyle(fontSize: 11)),
                 children: [
                   TextField(
@@ -358,14 +364,14 @@ class _HomePageState extends State<HomePage> {
                     decoration: const InputDecoration(
                       border: OutlineInputBorder(),
                       isDense: true,
-                      labelText: '发现页链接',
+                      labelText: '榜单页链接',
                     ),
                     maxLines: 2,
                   ),
                   const SizedBox(height: 6),
                   const Text(
-                    '默认用「什么值得买发现页」，取列表里第一个爆料的页面ID。'
-                    '如果以后这个链接失效，把新的发现页链接填到这里即可。',
+                    '默认用「精选 - 小时榜 - 24小时最热」，按榜单顺序取第一条商品的页面ID。'
+                    '如果以后榜单链接又改了，把新链接填到这里即可。',
                     style: TextStyle(fontSize: 11, color: Colors.black45, height: 1.4),
                   ),
                 ],
@@ -380,7 +386,7 @@ class _HomePageState extends State<HomePage> {
                 child: Text(
                   _busy
                       ? '正在获取…'
-                      : '点「自动取最新爆料」自动抓第一条爆料的评论；\n'
+                      : '点「自动取榜单首条」抓 24小时最热第一条商品的评论；\n'
                           '也可以粘贴任意商品链接再点「抓取此链接」。',
                   style: const TextStyle(
                       color: Colors.grey, height: 1.6, fontSize: 12.5),
@@ -412,7 +418,7 @@ class _HomePageState extends State<HomePage> {
                     size: 16, color: Color(0xFFE65100)),
                 const SizedBox(width: 4),
                 Text(
-                  f == null ? '最新爆料' : '第 ${_feedIndex + 1} 条爆料',
+                  f == null ? '24小时最热' : '榜单第 ${_feedIndex + 1} 条',
                   style: const TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w700,
@@ -427,7 +433,7 @@ class _HomePageState extends State<HomePage> {
             ),
             const SizedBox(height: 6),
             Text(
-              title.isEmpty ? '尚未获取到爆料' : title,
+              title.isEmpty ? '尚未获取到榜单商品' : title,
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(fontSize: 13, height: 1.35),

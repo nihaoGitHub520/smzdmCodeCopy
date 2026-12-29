@@ -9,21 +9,22 @@ import '../models/discover_item.dart';
 import 'number_filter.dart';
 
 /// 抓「什么值得买」的数据：
-/// 1) 发现页的最新爆料列表 → 取第一条的页面 ID
+/// 1) 榜单页（精选 - 小时榜 - 24小时最热）的条目列表 → 取第一条的页面 ID
 /// 2) 用页面 ID 抓该页面「最新评论」
 ///
-/// 关键点（2026-10 实测）：
-/// - 评论是 **服务端直出** 在 HTML 里的，不需要评论接口，禁用 F12 也不影响。
-/// - 页面里同时有「热门」`#commentTabBlockHot` 和「最新」`#commentTabBlockNew`，
-///   我们要的是「最新」，所以限定在 `#commentTabBlockNew` 内取。
-/// - 每条评论正文：`.comment-main-list-item-content-comment`
-/// - 评论时间：`.comment-main-list-item-content-info .content-info span`
-/// - 发现页列表：`#feed-main-list` 下的 `<li>`，条目自带 `articleid="3_184902762"`
-///   和 `href="https://www.smzdm.com/p/184902762/"`，取第一个即可。
+/// 关键点（2026-12 站点改版后）：
+/// - 榜单入口改为 https://www.smzdm.com/jingxuan/?tab=hour_rank&sub_tab=hot24
+/// - 新版卡片的标题在 h1~h5 里的 <a href="/p/xxx/">，链接内还带角标 <img>；
+///   商城/价格/时间/收藏/评论/去购买都在同一个卡片容器里。
+/// - 因为页面 class 会随版式变动，这里不写死单一 class：
+///   先按「标题链接」特征按文档顺序取 ID，再用常见容器补全字段，
+///   最后还有正则兜底，保证改版后仍能拿到榜单顺序。
+/// - 评论仍是服务端直出：优先 #commentTabBlockNew 内
+///   li.comment-main-list-item / .comment-main-list-item-content-comment。
 class SmzdmService {
   static const _userAgent =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-      '(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+      '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
   // -------------------------------------------------------------------------
   // 链接处理
@@ -56,17 +57,17 @@ class SmzdmService {
   }
 
   // -------------------------------------------------------------------------
-  // 发现页：最新爆料
+  // 榜单页：24小时最热
   // -------------------------------------------------------------------------
 
-  /// 抓发现页，按页面顺序返回爆料列表（最多 [limit] 条）
+  /// 抓榜单页，按页面顺序返回商品列表（最多 [limit] 条）
   static Future<List<DiscoverItem>> fetchDiscoverItems(
     String discoverUrl, {
     int limit = 10,
   }) async {
     final raw = discoverUrl.trim().isEmpty ? _defaultDiscover : discoverUrl.trim();
     final uri = Uri.tryParse(raw);
-    if (uri == null) throw Exception('发现页链接格式不正确');
+    if (uri == null) throw Exception('榜单页链接格式不正确');
 
     final body = await _get(uri.replace(fragment: ''), raw);
     return parseDiscoverItems(body, limit: limit);
@@ -75,143 +76,158 @@ class SmzdmService {
   static const _defaultDiscover =
       'https://www.smzdm.com/jingxuan/?tab=hour_rank&sub_tab=hot24';
 
-  /// 从精选页 HTML 解析爆料列表。
-  /// 兼容旧发现页 #feed-main-list，以及新版精选页的多种卡片结构。
+  /// 从榜单页 HTML 里解析商品列表（纯净函数，方便单测）
+  ///
+  /// 解析顺序（按文档顺序去重）：
+  /// 1. 标题链接：a[href*="/p/"] 且位于标题标签内 / 内嵌角标图 / 带 title 类
+  /// 2. 常见列表容器（#feed-main-list 等）里的 li[articleid]
+  /// 3. 兜底：其余 /p/ 链接、或直接正则扫全文
   static List<DiscoverItem> parseDiscoverItems(String html, {int limit = 10}) {
     final doc = html_parser.parse(html);
-    final items = <DiscoverItem>[];
+    final entries = <_FeedEntry>[];
     final seen = <String>{};
 
-    // 旧版发现页仍然优先使用原列表结构。
-    final oldContainer = doc.querySelector('#feed-main-list');
-    final oldRows = oldContainer?.querySelectorAll('li') ?? <Element>[];
-    for (final row in oldRows) {
-      _appendDiscoverItem(items, seen, row);
-      if (items.length >= limit) return items;
+    void add(String? id, Element? title, Element? card) {
+      if (id == null || id.isEmpty || !seen.add(id)) return;
+      entries.add(_FeedEntry(id, title, card));
     }
 
-    // 新版精选页使用 Nuxt SSR，商品卡片有稳定的
-    // .feed-horizontal-card 结构。必须优先以完整卡片为单位解析，
-    // 不能从 a 标签向上遇到任意包含 feed/card 的 class 就提前停止
-    // （例如标题 h3 本身也含 feed-horizontal-card 字样）。
-    final modernCards = doc.querySelectorAll('.feed-horizontal-card');
-    for (final card in modernCards) {
-      if (items.length >= limit) break;
-      _appendDiscoverItem(items, seen, card);
+    // --- 1) 主榜单：标题链接（新版精选页的核心特征） ---
+    for (final a in doc.querySelectorAll('a[href*="/p/"]')) {
+      final href = a.attributes['href'] ?? '';
+      if (href.contains('#comments')) continue;
+      final id = RegExp(r'/p/(\d{6,})').firstMatch(href)?.group(1);
+      if (id == null) continue;
+      if (!_looksLikeTitleLink(a) || _plainText(a).length < 4) continue;
+      add(id, a, _cardOf(a));
     }
 
-    // 兼容其它历史页面结构；新版页面已解析到明确卡片时不再扫描
-    // 所有 /p/ 链接，避免把评论链接、排行榜及促销区误判成商品。
-    if (items.isEmpty) {
-      for (final anchor in doc.querySelectorAll('a[href*="/p/"]')) {
-        if (items.length >= limit) break;
-
-        Element card = anchor;
-        Element? parent = anchor.parent;
-        for (var depth = 0; parent != null && depth < 8; depth++) {
-          final cls = parent.className;
-          final looksLikeCard = parent.localName == 'li' ||
-              parent.localName == 'article' ||
-              RegExp(r'(card|feed|item|article|goods|rank)', caseSensitive: false)
-                  .hasMatch(cls);
-          if (looksLikeCard) {
-            card = parent;
-            break;
-          }
-          parent = parent.parent;
+    // --- 2) 兼容旧版 / 新版列表容器，补全没被特征命中的条目 ---
+    const containerSelectors = [
+      '#feed-main-list',
+      '.feed-main-list',
+      '#feed-list',
+      '[id*="feed-main"]',
+      '.feed-block-list',
+    ];
+    for (final sel in containerSelectors) {
+      for (final c in doc.querySelectorAll(sel)) {
+        for (final node in c.querySelectorAll('li, [articleid]')) {
+          final id = _articleIdOf(node);
+          if (id == null) continue;
+          add(id,
+              node.querySelector('.feed-ver-title') ??
+                  node.querySelector('h3 a[href*="/p/"]'),
+              node);
         }
-        _appendDiscoverItem(items, seen, card, fallbackAnchor: anchor);
       }
     }
 
-    if (items.isEmpty) {
-      throw Exception('精选页没有解析到商品条目。网页可能触发验证，或页面结构再次变化。');
-    }
-    return items.take(limit).toList();
-  }
-
-  static void _appendDiscoverItem(
-    List<DiscoverItem> items,
-    Set<String> seen,
-    Element card, {
-    Element? fallbackAnchor,
-  }) {
-    final id = _articleIdOf(card) ??
-        (fallbackAnchor == null ? null : _articleIdOf(fallbackAnchor));
-    if (id == null || seen.contains(id)) return;
-
-    String textOf(List<String> selectors) {
-      for (final selector in selectors) {
-        final value = _plainText(card.querySelector(selector));
-        if (value.isNotEmpty) return value;
+    // --- 3) 结构全变时：只要页面上还有商品链接就按顺序取 ---
+    if (entries.isEmpty) {
+      for (final a in doc.querySelectorAll('a[href*="/p/"]')) {
+        final href = a.attributes['href'] ?? '';
+        if (href.contains('#comments')) continue;
+        add(RegExp(r'/p/(\d{6,})').firstMatch(href)?.group(1), a, _cardOf(a));
       }
-      return '';
     }
 
-    var title = textOf([
-      '.feed-horizontal-card__title-link',
-      '.feed-horizontal-card__title',
-      '.feed-ver-title',
-      '[class*="title"]',
-      'h1',
-      'h2',
-      'h3',
-    ]);
-    if (title.isEmpty) {
-      title = _plainText(fallbackAnchor ?? card.querySelector('a[href*="/p/"]'));
+    // --- 4) 最后兜底：服务端直出的 HTML 文本里扫 /p/<id>/ ---
+    if (entries.isEmpty) {
+      for (final m in RegExp(r'/p/(\d{6,})/').allMatches(html)) {
+        add(m.group(1), null, null);
+      }
     }
-    if (title.isEmpty) title = _plainText(card);
-    if (title.isEmpty) return;
 
-    seen.add(id);
-    items.add(DiscoverItem(
-      id: id,
-      title: title,
-      mall: textOf([
-        '.feed-horizontal-deal-card__mall',
-        'a.tag-bottom-right',
-        '[class*="mall"]',
-        '[class*="shop"]',
-        '[class*="merchant"]',
-      ]),
-      price: _discoverPrice(card),
-      time: textOf([
-        '.feed-horizontal-card__time',
-        '.feed-ver-date',
-        '[class*="time"]',
-        'time',
-      ]),
-    ));
+    if (entries.isEmpty) {
+      throw Exception('榜单页里没找到商品ID（页面结构可能又改了，或被反爬拦截）');
+    }
+
+    return entries
+        .take(limit)
+        .map((e) => DiscoverItem(
+              id: e.id,
+              title: _plainText(e.title),
+              mall: _mallOf(e.card),
+              price: _priceOf(e.card),
+              time: _timeOf(e.card),
+            ))
+        .toList();
   }
 
-  /// 从新版价格组件拼接完整价格，避免 DOM 节点之间的空格把小数拆开。
-  static String _discoverPrice(Element card) {
-    final main = card.querySelector('.feed-deal-price__main');
-    if (main != null) {
-      final value = main.text.replaceAll(RegExp(r'\s+'), '').trim();
-      if (value.isNotEmpty) return value;
-    }
-    for (final selector in ['.z-highlight', '[class*="price"]']) {
-      final value = _plainText(card.querySelector(selector));
-      if (value.isNotEmpty) return value;
-    }
-    return '';
+  /// 标题链接特征：标题标签内 / 内嵌角标图 / class 带 title、feed 字样
+  static bool _looksLikeTitleLink(Element a) {
+    final parent = a.parent;
+    final tag = parent is Element ? parent.localName : '';
+    if (const ['h1', 'h2', 'h3', 'h4', 'h5', 'h6'].contains(tag)) return true;
+    if (a.querySelector('img') != null) return true;
+    final cls = a.attributes['class'] ?? '';
+    return cls.contains('title') || cls.contains('feed-ver') || cls.contains('feed-block');
   }
 
-  /// 取一个 `<li>` 的页面 ID：先看 articleid 属性，再退回 /p/<id>/ 链接
-  static String? _articleIdOf(Element li) {
-    final attr = li.attributes['articleid'];
+  /// 从标题链接向上找「商品卡片」容器（含去购买 / 收藏 / 评论 / articleid）
+  static Element? _cardOf(Element a) {
+    Element? cur = a;
+    for (var i = 0; i < 8 && cur != null; i++) {
+      final text = _plainText(cur);
+      if (cur.attributes['articleid'] != null ||
+          cur.querySelector('a[href*="go.smzdm.com"]') != null ||
+          (text.contains('评论') &&
+              (text.contains('收藏') || text.contains('去购买')))) {
+        return cur;
+      }
+      final p = cur.parent;
+      cur = p is Element ? p : null;
+    }
+    return null;
+  }
+
+  /// 取一个节点的页面 ID：先看 articleid 属性，再退回 /p/<id>/ 链接
+  static String? _articleIdOf(Element node) {
+    final attr = node.attributes['articleid'];
     if (attr != null) {
       final m = RegExp(r'(\d{6,})').firstMatch(attr);
       if (m != null) return m.group(1);
     }
-    final href = (li.localName == 'a' ? li : li.querySelector('a[href*="/p/"]'))
-        ?.attributes['href'];
+    final href = node.querySelector('a[href*="/p/"]')?.attributes['href'];
     if (href != null) {
       final m = RegExp(r'/p/(\d+)').firstMatch(href);
       if (m != null) return m.group(1);
     }
     return null;
+  }
+
+  static String _mallOf(Element? card) {
+    if (card == null) return '';
+    final el = card.querySelector('a.tag-bottom-right') ??
+        card.querySelector('a[href*="/mall/"]') ??
+        card.querySelector('[class*="mall"]');
+    return _plainText(el);
+  }
+
+  static String _priceOf(Element? card) {
+    if (card == null) return '';
+    final el = card.querySelector('.z-highlight') ??
+        card.querySelector('[class*="price"]') ??
+        card.querySelector('[class*="highlight"]');
+    final t = _plainText(el);
+    if (t.isNotEmpty) return t;
+    return RegExp(r'¥\s*\d+(?:\.\d+)?')
+            .firstMatch(_plainText(card))
+            ?.group(0)
+            ?.replaceAll(' ', '') ??
+        '';
+  }
+
+  static String _timeOf(Element? card) {
+    if (card == null) return '';
+    final el = card.querySelector('.feed-ver-date') ??
+        card.querySelector('[class*="date"]');
+    final t = _plainText(el);
+    return RegExp(r'\d{1,2}:\d{2}|\d{1,2}-\d{2}')
+            .firstMatch(t.isNotEmpty ? t : _plainText(card))
+            ?.group(0) ??
+        t;
   }
 
   static String _plainText(Element? el) =>
@@ -239,18 +255,29 @@ class SmzdmService {
   static List<CommentItem> parseComments(String html) {
     final doc = html_parser.parse(html);
 
-    // 限定「最新」列表；若页面结构变化则退回全局
+    // 限定「最新」列表；若页面结构变化则逐层退回全局
     var items =
         doc.querySelectorAll('#commentTabBlockNew li.comment-main-list-item');
     if (items.isEmpty) {
       items = doc.querySelectorAll('li.comment-main-list-item');
     }
+    if (items.isEmpty) {
+      items = doc.querySelectorAll(
+          '[id*="commentTabBlockNew"] li, [class*="comment-list"] > li');
+    }
 
     if (items.isEmpty) {
       // 再兜底：直接找正文节点
+      var nodes =
+          doc.querySelectorAll('.comment-main-list-item-content-comment');
+      if (nodes.isEmpty) {
+        nodes = doc
+            .querySelectorAll('[class*="comment"][class*="content"]')
+            .where((e) => e.children.length <= 2)
+            .toList();
+      }
       final fallback = <CommentItem>[];
-      for (final b
-          in doc.querySelectorAll('.comment-main-list-item-content-comment')) {
+      for (final b in nodes) {
         final t = _plainText(b);
         if (t.isNotEmpty) {
           fallback.add(CommentItem(
@@ -293,14 +320,35 @@ class SmzdmService {
         'Accept':
             'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         'Accept-Language': 'zh-CN,zh;q=0.9',
-        'Referer': referer,
+        // 用站点首页做来源，比自引用 Referer 更不容易被风控
+        'Referer': referer.startsWith('https://www.smzdm.com/')
+            ? 'https://www.smzdm.com/'
+            : referer,
       },
     ).timeout(const Duration(seconds: 25));
 
+    // 统一按 UTF-8 解码，避免中文乱码
+    final body = utf8.decode(resp.bodyBytes, allowMalformed: true);
+
+    // 站点反爬会返回 202 + probe.js 验证页，给出可识别的提示
     if (resp.statusCode != 200) {
+      if (resp.statusCode == 202 || body.contains('probe.js')) {
+        throw Exception('被网站反爬拦截（HTTP 202 验证页），请稍后重试或换个网络');
+      }
       throw Exception('网页返回状态码 ${resp.statusCode}');
     }
-    // 统一按 UTF-8 解码，避免中文乱码
-    return utf8.decode(resp.bodyBytes, allowMalformed: true);
+    if (body.length < 2000 && body.contains('probe.js')) {
+      throw Exception('被网站反爬拦截（验证页），请稍后重试或换个网络');
+    }
+    return body;
   }
+}
+
+/// 解析过程中暂存的一条榜单记录
+class _FeedEntry {
+  final String id;
+  final Element? title;
+  final Element? card;
+
+  const _FeedEntry(this.id, this.title, this.card);
 }
