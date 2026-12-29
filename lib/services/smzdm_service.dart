@@ -90,26 +90,38 @@ class SmzdmService {
       if (items.length >= limit) return items;
     }
 
-    // 新版精选页：通过商品详情链接 /p/<id>/ 找到商品卡片，
-    // 不再依赖单一的列表 ID 或 class。
-    for (final anchor in doc.querySelectorAll('a[href*="/p/"]')) {
+    // 新版精选页使用 Nuxt SSR，商品卡片有稳定的
+    // .feed-horizontal-card 结构。必须优先以完整卡片为单位解析，
+    // 不能从 a 标签向上遇到任意包含 feed/card 的 class 就提前停止
+    // （例如标题 h3 本身也含 feed-horizontal-card 字样）。
+    final modernCards = doc.querySelectorAll('.feed-horizontal-card');
+    for (final card in modernCards) {
       if (items.length >= limit) break;
+      _appendDiscoverItem(items, seen, card);
+    }
 
-      Element card = anchor;
-      Element? parent = anchor.parent;
-      for (var depth = 0; parent != null && depth < 6; depth++) {
-        final cls = parent.className;
-        final looksLikeCard = parent.localName == 'li' ||
-            parent.localName == 'article' ||
-            RegExp(r'(card|feed|item|article|goods|rank)', caseSensitive: false)
-                .hasMatch(cls);
-        if (looksLikeCard) {
-          card = parent;
-          break;
+    // 兼容其它历史页面结构；新版页面已解析到明确卡片时不再扫描
+    // 所有 /p/ 链接，避免把评论链接、排行榜及促销区误判成商品。
+    if (items.isEmpty) {
+      for (final anchor in doc.querySelectorAll('a[href*="/p/"]')) {
+        if (items.length >= limit) break;
+
+        Element card = anchor;
+        Element? parent = anchor.parent;
+        for (var depth = 0; parent != null && depth < 8; depth++) {
+          final cls = parent.className;
+          final looksLikeCard = parent.localName == 'li' ||
+              parent.localName == 'article' ||
+              RegExp(r'(card|feed|item|article|goods|rank)', caseSensitive: false)
+                  .hasMatch(cls);
+          if (looksLikeCard) {
+            card = parent;
+            break;
+          }
+          parent = parent.parent;
         }
-        parent = parent.parent;
+        _appendDiscoverItem(items, seen, card, fallbackAnchor: anchor);
       }
-      _appendDiscoverItem(items, seen, card, fallbackAnchor: anchor);
     }
 
     if (items.isEmpty) {
@@ -137,6 +149,8 @@ class SmzdmService {
     }
 
     var title = textOf([
+      '.feed-horizontal-card__title-link',
+      '.feed-horizontal-card__title',
       '.feed-ver-title',
       '[class*="title"]',
       'h1',
@@ -154,21 +168,34 @@ class SmzdmService {
       id: id,
       title: title,
       mall: textOf([
+        '.feed-horizontal-deal-card__mall',
         'a.tag-bottom-right',
         '[class*="mall"]',
         '[class*="shop"]',
         '[class*="merchant"]',
       ]),
-      price: textOf([
-        '.z-highlight',
-        '[class*="price"]',
-      ]),
+      price: _discoverPrice(card),
       time: textOf([
+        '.feed-horizontal-card__time',
         '.feed-ver-date',
         '[class*="time"]',
         'time',
       ]),
     ));
+  }
+
+  /// 从新版价格组件拼接完整价格，避免 DOM 节点之间的空格把小数拆开。
+  static String _discoverPrice(Element card) {
+    final main = card.querySelector('.feed-deal-price__main');
+    if (main != null) {
+      final value = main.text.replaceAll(RegExp(r'\\s+'), '').trim();
+      if (value.isNotEmpty) return value;
+    }
+    for (final selector in ['.z-highlight', '[class*="price"]']) {
+      final value = _plainText(card.querySelector(selector));
+      if (value.isNotEmpty) return value;
+    }
+    return '';
   }
 
   /// 取一个 `<li>` 的页面 ID：先看 articleid 属性，再退回 /p/<id>/ 链接
