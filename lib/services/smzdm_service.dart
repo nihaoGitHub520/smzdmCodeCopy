@@ -73,33 +73,102 @@ class SmzdmService {
   }
 
   static const _defaultDiscover =
-      'https://faxian.smzdm.com/h2s8645t0f0c0p1/';
+      'https://www.smzdm.com/jingxuan/?tab=hour_rank&sub_tab=hot24';
 
-  /// 从发现页 HTML 里解析爆料列表（纯净函数，方便单测）
+  /// 从精选页 HTML 解析爆料列表。
+  /// 兼容旧发现页 #feed-main-list，以及新版精选页的多种卡片结构。
   static List<DiscoverItem> parseDiscoverItems(String html, {int limit = 10}) {
     final doc = html_parser.parse(html);
-    final container = doc.querySelector('#feed-main-list');
-    if (container == null) {
-      throw Exception('发现页里没找到爆料列表（#feed-main-list）');
-    }
-
     final items = <DiscoverItem>[];
-    for (final li in container.querySelectorAll('li')) {
-      final id = _articleIdOf(li);
-      if (id == null) continue;
+    final seen = <String>{};
 
-      items.add(DiscoverItem(
-        id: id,
-        title: _plainText(li.querySelector('.feed-ver-title')),
-        mall: _plainText(li.querySelector('a.tag-bottom-right')),
-        price: _plainText(li.querySelector('.z-highlight')),
-        time: _plainText(li.querySelector('.feed-ver-date')),
-      ));
-      if (items.length >= limit) break;
+    // 旧版发现页仍然优先使用原列表结构。
+    final oldContainer = doc.querySelector('#feed-main-list');
+    final oldRows = oldContainer?.querySelectorAll('li') ?? <Element>[];
+    for (final row in oldRows) {
+      _appendDiscoverItem(items, seen, row);
+      if (items.length >= limit) return items;
     }
 
-    if (items.isEmpty) throw Exception('爆料列表里没有可用的页面ID');
-    return items;
+    // 新版精选页：通过商品详情链接 /p/<id>/ 找到商品卡片，
+    // 不再依赖单一的列表 ID 或 class。
+    for (final anchor in doc.querySelectorAll('a[href*="/p/"]')) {
+      if (items.length >= limit) break;
+
+      Element card = anchor;
+      Element? parent = anchor.parent;
+      for (var depth = 0; parent != null && depth < 6; depth++) {
+        final cls = parent.className;
+        final looksLikeCard = parent.localName == 'li' ||
+            parent.localName == 'article' ||
+            RegExp(r'(card|feed|item|article|goods|rank)', caseSensitive: false)
+                .hasMatch(cls);
+        if (looksLikeCard) {
+          card = parent;
+          break;
+        }
+        parent = parent.parent;
+      }
+      _appendDiscoverItem(items, seen, card, fallbackAnchor: anchor);
+    }
+
+    if (items.isEmpty) {
+      throw Exception('精选页没有解析到商品条目。网页可能触发验证，或页面结构再次变化。');
+    }
+    return items.take(limit).toList();
+  }
+
+  static void _appendDiscoverItem(
+    List<DiscoverItem> items,
+    Set<String> seen,
+    Element card, {
+    Element? fallbackAnchor,
+  }) {
+    final id = _articleIdOf(card) ??
+        (fallbackAnchor == null ? null : _articleIdOf(fallbackAnchor));
+    if (id == null || seen.contains(id)) return;
+
+    String textOf(List<String> selectors) {
+      for (final selector in selectors) {
+        final value = _plainText(card.querySelector(selector));
+        if (value.isNotEmpty) return value;
+      }
+      return '';
+    }
+
+    var title = textOf([
+      '.feed-ver-title',
+      '[class*="title"]',
+      'h1',
+      'h2',
+      'h3',
+    ]);
+    if (title.isEmpty) {
+      title = _plainText(fallbackAnchor ?? card.querySelector('a[href*="/p/"]'));
+    }
+    if (title.isEmpty) title = _plainText(card);
+    if (title.isEmpty) return;
+
+    seen.add(id);
+    items.add(DiscoverItem(
+      id: id,
+      title: title,
+      mall: textOf([
+        'a.tag-bottom-right',
+        '[class*="mall"]',
+        '[class*="shop"]',
+        '[class*="merchant"]',
+      ]),
+      price: textOf([
+        '.z-highlight',
+        '[class*="price"]',
+      ]),
+      time: textOf([
+        '.feed-ver-date',
+        '[class*="time"]',
+        'time',
+      ]),
+    ));
   }
 
   /// 取一个 `<li>` 的页面 ID：先看 articleid 属性，再退回 /p/<id>/ 链接
