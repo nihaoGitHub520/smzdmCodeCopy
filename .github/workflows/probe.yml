@@ -1,0 +1,31 @@
+name: Probe SMZDM HTML
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch page
+        run: |
+          curl -sS -L -m 30 \
+            -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" \
+            -H "Accept: text/html,application/xhtml+xml" \
+            -H "Accept-Language: zh-CN,zh;q=0.9" \
+            "https://www.smzdm.com/jingxuan/?tab=hour_rank&sub_tab=hot24" \
+            -o page.html -w "code=%{http_code} size=%{size_download}\n"
+          wc -c page.html
+      - name: Inspect structure
+        run: |
+          echo "--- ids/classes containing feed ---"
+          grep -oE '(id|class)="[^"]*feed[^"]*"' page.html | sort | uniq -c | sort -rn | head -40 || true
+          echo "--- articleid ---"
+          grep -oE 'articleid="[^"]*"' page.html | head -20 || true
+          echo "--- h3 sample ---"
+          grep -oE '<h3[^>]*>.{0,400}' page.html | head -3 || true
+          echo "--- head ---"
+          head -c 600 page.html || true
+      - name: Upload HTML
+        uses: actions/upload-artifact@v4
+        with:
+          name: smzdm-page
+          path: page.html
