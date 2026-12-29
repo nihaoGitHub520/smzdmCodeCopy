@@ -92,6 +92,41 @@ jobs:
           print(s)
           PY
 
+      # webview_flutter_android 的 lintVitalAnalyzeRelease 会在 AGP lint 里崩
+      # (JavaDocParser.parseDataItem NoSuchMethodError)，与打包无关，直接禁用
+      - name: Disable broken lintVital tasks
+        run: |
+          python3 - <<'PY'
+          import pathlib
+
+          kts = pathlib.Path('android/build.gradle.kts')
+          groovy = pathlib.Path('android/build.gradle')
+          kts_block = '''
+          // Workaround: AGP lint crashes on webview_flutter_android sources
+          subprojects {
+              tasks.configureEach {
+                  if (name.startsWith("lintVital")) enabled = false
+              }
+          }
+          '''
+          groovy_block = '''
+          // Workaround: AGP lint crashes on webview_flutter_android sources
+          subprojects {
+              tasks.configureEach {
+                  if (name.startsWith('lintVital')) enabled = false
+              }
+          }
+          '''
+          target = kts if kts.exists() else groovy
+          if not target.exists():
+              raise SystemExit('no root gradle file found')
+          s = target.read_text(encoding='utf-8')
+          if 'lintVital' not in s:
+              target.write_text(s + (kts_block if target == kts else groovy_block),
+                                encoding='utf-8')
+          print('patched:', target)
+          PY
+
       - name: Install dependencies
         run: flutter pub get
 
