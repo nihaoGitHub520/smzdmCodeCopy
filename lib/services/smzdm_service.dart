@@ -37,10 +37,13 @@ class SmzdmService {
   // App 端开放接口（2026-12-30 抓包 + 签名还原，不走网页，不受 probe.js 反爬影响）
   //
   // 1) 24小时最热榜单：haojia-api.smzdm.com/home/list?tag_id=hot24
+  //    mall_ids=8645 对应 App 界面里的「拼多多」商城筛选（抓包实测），
+  //    不带该参数会混入京东/天猫/唯品会等其它商城的爆料。
   //    sign = MD5(非空参数按 key 排序拼 k=v&... 再追加 &key=<APP_KEY>).大写
   //    time 用当前毫秒时间戳，服务端不需要 cookie。
   // 2) 最新评论：zhiyou.m.smzdm.com/user/comment/ajax_comment_list
-  //    无签名，POST article_id & channel_id=1 & order=new 即得 10 条最新评论。
+  //    无签名，POST article_id & channel_id=1 & order=new 即得 10 条最新评论；
+  //    order 对应评论界面的排序按钮：hot=最热 / new=最晚 / old=最早。
   // -------------------------------------------------------------------------
   static const _hot24ApiHost = 'haojia-api.smzdm.com';
   static const _hot24ApiPath = '/home/list';
@@ -115,13 +118,23 @@ class SmzdmService {
     final clean = uri.replace(fragment: '');
     final body = await _get(clean, raw);
     try {
-      return parseDiscoverItems(body, limit: limit);
+      return _onlyPdd(parseDiscoverItems(body, limit: limit));
     } catch (_) {
       // 200 但返回空壳 / 新版结构没解析出来时，再用 WebView 抓一次
       final fallback = htmlFetcher;
       if (fallback == null) rethrow;
-      return parseDiscoverItems(await fallback(clean.toString()), limit: limit);
+      return _onlyPdd(
+        parseDiscoverItems(await fallback(clean.toString()), limit: limit),
+      );
     }
+  }
+
+  /// 网页回落路线也只留拼多多；mall 为空表示网页没解析出商城，无法判断则保留
+  static List<DiscoverItem> _onlyPdd(List<DiscoverItem> items) {
+    final out = items
+        .where((e) => e.mall.isEmpty || e.mall.contains('拼多多'))
+        .toList();
+    return out.isEmpty ? items : out;
   }
 
   static const _defaultDiscover =
@@ -390,7 +403,7 @@ class SmzdmService {
         'price_lt': '',
         'sys_v': '14',
         'reflow_page': '1',
-        'mall_ids': '',
+        'mall_ids': '8645', // 拼多多
         'exclude_article_ids': '',
         'tab_category_id_str': '',
         'sys_o': 'android',
@@ -468,6 +481,8 @@ class SmzdmService {
       if (malls is List && malls.isNotEmpty && malls.first is Map) {
         mall = (malls.first as Map)['article_title']?.toString() ?? '';
       }
+      // 双保险：万一服务端忽略 mall_ids 混入其它商城，这里再剔一次
+      if (mall.isNotEmpty && !mall.contains('拼多多')) continue;
       final price = row['article_price']?.toString() ?? '';
       out.add(DiscoverItem(
         id: id,
@@ -493,10 +508,25 @@ class SmzdmService {
         'Referer': 'https://www.smzdm.com/',
         'X-Requested-With': 'com.smzdm.client.android',
       },
+      // 抓包里评论排序由 order 控制：hot=最热 / new=最晚(最新) / old=最早，
+      // 这里固定用 new；sort_v2 为空表示首屏（翻页时才带 next_sort_v2）。
+      // 刻意不传 is_fold_comment=-1：实测它会过滤掉最新的折叠评论，反而漏码。
       body: {
         'article_id': id,
         'channel_id': '1',
         'order': 'new',
+        'root_id': '0',
+        'sort_v2': '',
+        'self_id': '0',
+        'comment_id': '0',
+        'atta': '1',
+        'with_link': '1',
+        'zhi_filter': '0',
+        'is_zhi': '0',
+        'page_from': '0',
+        'with_detection': '',
+        'with_wx_link': '1',
+        'is_video_cover': '0',
       },
     ).timeout(const Duration(seconds: 20));
     if (resp.statusCode != 200) {

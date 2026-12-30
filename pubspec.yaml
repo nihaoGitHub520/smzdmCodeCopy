@@ -1,7 +1,7 @@
 name: smzdm_number_app
 description: 多多福袋助手 - 自动抓取什么值得买最新爆料、提取9位福袋码并一键跳拼多多搜索
 publish_to: 'none'
-version: 1.5.0+6
+version: 1.5.1+7
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
