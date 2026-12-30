@@ -1,7 +1,7 @@
 name: smzdm_number_app
 description: 多多福袋助手 - 自动抓取什么值得买最新爆料、提取9位福袋码并一键跳拼多多搜索
 publish_to: 'none'
-version: 1.4.0+5
+version: 1.5.0+6
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
@@ -11,6 +11,7 @@ dependencies:
     sdk: flutter
   http: ^1.2.0          # 网络请求，抓取发现页 / 详情页
   html: ^0.15.4         # 解析 HTML，提取爆料与评论
+  crypto: ^3.0.3        # 生成 App 开放接口的 MD5 签名
   shared_preferences: ^2.2.0  # 本地保存链接
   url_launcher: ^6.2.6        # 打开拼多多深链 pinduoduo://
   webview_flutter: ^4.10.0    # 用真实浏览器内核过站点 JS 挑战并取回页面 DOM

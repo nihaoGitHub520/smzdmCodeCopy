@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:crypto/crypto.dart';
 import 'package:html/dom.dart';
 import 'package:html/parser.dart' as html_parser;
 import 'package:http/http.dart' as http;
@@ -31,6 +32,32 @@ class SmzdmService {
   static const _userAgent =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+  // -------------------------------------------------------------------------
+  // App 端开放接口（2026-12-30 抓包 + 签名还原，不走网页，不受 probe.js 反爬影响）
+  //
+  // 1) 24小时最热榜单：haojia-api.smzdm.com/home/list?tag_id=hot24
+  //    sign = MD5(非空参数按 key 排序拼 k=v&... 再追加 &key=<APP_KEY>).大写
+  //    time 用当前毫秒时间戳，服务端不需要 cookie。
+  // 2) 最新评论：zhiyou.m.smzdm.com/user/comment/ajax_comment_list
+  //    无签名，POST article_id & channel_id=1 & order=new 即得 10 条最新评论。
+  // -------------------------------------------------------------------------
+  static const _hot24ApiHost = 'haojia-api.smzdm.com';
+  static const _hot24ApiPath = '/home/list';
+
+  /// 客户端固定密钥（App native 库里的 default native key）
+  static const _appKey = r'apr1$AwP!wRRT$gJ/q.X24poeBInlUJC';
+
+  static const _commentApiUrl =
+      'https://zhiyou.m.smzdm.com/user/comment/ajax_comment_list';
+
+  static const _appUserAgent =
+      'smzdm_android_V11.2.10 rv:1210 (2509FPN0BC;Android14;zh)smzdmapp';
+
+  static const _h5UserAgent =
+      'Mozilla/5.0 (Linux; Android 14; 2509FPN0BC) AppleWebKit/537.36 '
+      '(KHTML, like Gecko) Version/4.0 Chrome/131.0.0.0 Mobile Safari/537.36 '
+      'smzdm_android_V11.2.10 rv:1210 (2509FPN0BC;Android14;zh) smzdmapp';
 
   // -------------------------------------------------------------------------
   // 链接处理
@@ -74,6 +101,16 @@ class SmzdmService {
     final raw = discoverUrl.trim().isEmpty ? _defaultDiscover : discoverUrl.trim();
     final uri = Uri.tryParse(raw);
     if (uri == null) throw Exception('榜单页链接格式不正确');
+
+    // 默认 24 小时最热榜单优先用 App 接口（无反爬、返回结构稳定）
+    if (raw.isEmpty || raw == _defaultDiscover) {
+      try {
+        final list = await _fetchHot24FromApi(limit);
+        if (list.isNotEmpty) return list;
+      } catch (_) {
+        // 接口失效就回落到原来的网页 / WebView 路线
+      }
+    }
 
     final clean = uri.replace(fragment: '');
     final body = await _get(clean, raw);
@@ -261,6 +298,17 @@ class SmzdmService {
     final uri = Uri.tryParse(target);
     if (uri == null) throw Exception('链接格式不正确');
 
+    // 能解析出页面 ID 就先走无签名的最新评论接口
+    final articleId = RegExp(r'/p/(\d+)').firstMatch(target)?.group(1);
+    if (articleId != null) {
+      try {
+        final list = await _fetchCommentsFromApi(articleId);
+        if (list.isNotEmpty) return list;
+      } catch (_) {
+        // 接口失效就回落到详情页 HTML / WebView
+      }
+    }
+
     final clean = uri.replace(fragment: '');
     final body = await _get(clean, target);
     final list = parseComments(body);
@@ -326,6 +374,161 @@ class SmzdmService {
       ));
     }
     return list;
+  }
+
+  // -------------------------------------------------------------------------
+  // App 开放接口
+  // -------------------------------------------------------------------------
+
+  /// 榜单请求的固定参数（time 用当前毫秒时间戳）
+  static Map<String, String> _hot24Params() => {
+        'haojia_title_abtest': 'b',
+        'screen_h': '1080',
+        'device_type_name': '2509FPN0BC',
+        'reflow_position': '1',
+        'device_brand_name': 'XIAOMI',
+        'price_lt': '',
+        'sys_v': '14',
+        'reflow_page': '1',
+        'mall_ids': '',
+        'exclude_article_ids': '',
+        'tab_category_id_str': '',
+        'sys_o': 'android',
+        'screen_w': '608',
+        'past_num': '0',
+        'banner_log': '',
+        'limit': '20',
+        'ab_test': 'b',
+        'tag_id': 'hot24',
+        'price_gt': '',
+        'category_ids': '',
+        'page': '1',
+        'time_sort': '',
+        'order': 'recommend',
+        'zhuanzai_ab': 'b',
+        'weixin': '0',
+        'f': 'android',
+        'v': '11.2.10',
+        'basic_v': '0',
+        'time': DateTime.now().millisecondsSinceEpoch.toString(),
+      };
+
+  /// 生成 App 接口签名：非空参数按 key 字典序拼 k=v&...，追加 &key=<APP_KEY> 取 MD5 大写
+  static String _sign(Map<String, String> params) {
+    final keys = params.keys.where((k) => params[k]!.isNotEmpty).toList()
+      ..sort();
+    final raw = keys.map((k) => '$k=${params[k]}').join('&');
+    return md5.convert(utf8.encode('$raw&key=$_appKey')).toString().toUpperCase();
+  }
+
+  /// 24小时最热榜单（App 接口）
+  static Future<List<DiscoverItem>> _fetchHot24FromApi(int limit) async {
+    final params = _hot24Params();
+    final uri = Uri.https(
+      _hot24ApiHost,
+      _hot24ApiPath,
+      {...params, 'sign': _sign(params)},
+    );
+    final resp = await http.get(
+      uri,
+      headers: {
+        'User-Agent': _appUserAgent,
+        'Accept': 'application/json, text/plain, */*',
+      },
+    ).timeout(const Duration(seconds: 20));
+    if (resp.statusCode != 200) {
+      throw Exception('榜单接口返回 ${resp.statusCode}');
+    }
+    return parseHot24Api(
+      utf8.decode(resp.bodyBytes, allowMalformed: true),
+      limit: limit,
+    );
+  }
+
+  /// 解析榜单接口的 data.rows（纯净函数，方便单测）
+  static List<DiscoverItem> parseHot24Api(String body, {int limit = 10}) {
+    final decoded = json.decode(body);
+    if (decoded is! Map) throw Exception('榜单接口返回格式异常');
+    final code = decoded['error_code']?.toString();
+    if (code != null && code != '0') {
+      throw Exception('榜单接口：${decoded['error_msg'] ?? code}');
+    }
+    final rows = (decoded['data'] as Map?)?['rows'];
+    if (rows is! List) throw Exception('榜单接口没有 rows');
+
+    final out = <DiscoverItem>[];
+    final seen = <String>{};
+    for (final row in rows) {
+      if (row is! Map) continue;
+      final id = row['article_id']?.toString() ?? '';
+      if (!RegExp(r'^\d{6,}$').hasMatch(id) || !seen.add(id)) continue;
+
+      var mall = '';
+      final malls = row['article_mall'];
+      if (malls is List && malls.isNotEmpty && malls.first is Map) {
+        mall = (malls.first as Map)['article_title']?.toString() ?? '';
+      }
+      final price = row['article_price']?.toString() ?? '';
+      out.add(DiscoverItem(
+        id: id,
+        title: row['article_title']?.toString() ?? '',
+        mall: mall,
+        price: price.isEmpty ? '' : '¥$price',
+        time: row['article_format_date']?.toString() ?? '',
+      ));
+      if (out.length >= limit) break;
+    }
+    if (out.isEmpty) throw Exception('榜单接口没返回商品');
+    return out;
+  }
+
+  /// 最新评论（App 端无签名 H5 接口）
+  static Future<List<CommentItem>> _fetchCommentsFromApi(String id) async {
+    final resp = await http.post(
+      Uri.parse(_commentApiUrl),
+      headers: {
+        'User-Agent': _h5UserAgent,
+        'Accept': 'application/json, text/plain, */*',
+        'Origin': 'https://www.smzdm.com',
+        'Referer': 'https://www.smzdm.com/',
+        'X-Requested-With': 'com.smzdm.client.android',
+      },
+      body: {
+        'article_id': id,
+        'channel_id': '1',
+        'order': 'new',
+      },
+    ).timeout(const Duration(seconds: 20));
+    if (resp.statusCode != 200) {
+      throw Exception('评论接口返回 ${resp.statusCode}');
+    }
+    return parseCommentApi(
+      utf8.decode(resp.bodyBytes, allowMalformed: true),
+    );
+  }
+
+  /// 解析评论接口的 data.rows（纯净函数，方便单测）
+  static List<CommentItem> parseCommentApi(String body) {
+    final decoded = json.decode(body);
+    if (decoded is! Map) return [];
+    final rows = (decoded['data'] as Map?)?['rows'];
+    if (rows is! List) return [];
+
+    final out = <CommentItem>[];
+    for (final row in rows) {
+      if (row is! Map) continue;
+      final text =
+          (row['content']?.toString() ?? '').replaceAll(RegExp(r'\s+'), ' ').trim();
+      if (text.isEmpty) continue;
+      out.add(CommentItem(
+        text: text,
+        time: row['creation_date']?.toString() ??
+            row['creation_time']?.toString() ??
+            '',
+        code: NumberFilter.collapseTo9(text),
+      ));
+    }
+    return out;
   }
 
   // -------------------------------------------------------------------------
